@@ -13,6 +13,7 @@
 #include <linux/fs.h>       /* for register_chrdev */
 #include <linux/uaccess.h>  /* for get_user and put_user */
 #include <linux/string.h>   /* for memset. NOTE - not string.h!*/
+#include <linux/slab.h>
 
 MODULE_LICENSE("GPL");
 
@@ -105,6 +106,7 @@ static ssize_t device_read(struct file* file, char __user* buffer, size_t length
 // the device file attempts to write to it
 static ssize_t device_write(struct file* file, const char __user* buffer, size_t length, loff_t* offset) {
   ssize_t i;
+  char* temp_message;
   struct channel_node* current_channel = ((struct fd_data*)file->private_data)->current_channel;
   // check if a channel has been selected
   if (((struct fd_data*)file->private_data)->current_channel == NULL) {
@@ -122,7 +124,6 @@ static ssize_t device_write(struct file* file, const char __user* buffer, size_t
   }
 
   printk("Invoking device_write(%p,%ld)\n", file, length);
-  char* temp_message;
   if (!(temp_message = kmalloc(length * sizeof(char), GFP_KERNEL))) {
     return -ENOMEM;
   }
@@ -161,36 +162,37 @@ struct channel_node* create_channel_node(unsigned long channel_id) {
 
 struct channel_node* get_channel_node(struct slot_device* slot_dev, unsigned long channel_id) {
   // get the channel node for the given channel id, creating it if it doesn't exist
-  struct channel_node* current = slot_dev->channels;
+  struct channel_node* curr = slot_dev->channels;
   struct channel_node* new_channel;
-  if (current == NULL) {
-    if ((current = create_channel_node(channel_id)) == NULL) {
+  if (curr == NULL) {
+    if ((curr = create_channel_node(channel_id)) == NULL) {
       return NULL;
     }
-    slot_dev->channels = current;
-    return current;
+    slot_dev->channels = curr;
+    return curr;
   }
 
   while (TRUE) {
-    if (current->channel_id == channel_id) {
-      return current;
+    if (curr->channel_id == channel_id) {
+      return curr;
     }
-    if (current->next == NULL) {
+    if (curr->next == NULL) {
       break;
     }
-    current = current->next;
+    curr = curr->next;
 
   }
   if ((new_channel = create_channel_node(channel_id)) == NULL) {
     return NULL;
   }
-  current->next = new_channel;
+  curr->next = new_channel;
   return new_channel;
 }
 
 
 //----------------------------------------------------------------
 static long device_ioctl(struct file* file, unsigned int ioctl_command_id, unsigned long ioctl_param) {
+  struct channel_node* channel;
   // Switch according to the ioctl called
   switch( ioctl_command_id ) {
     // Set the message of the device driver
@@ -199,7 +201,7 @@ static long device_ioctl(struct file* file, unsigned int ioctl_command_id, unsig
         printk( "Invoking ioctl: channel id is 0\n" );
         return -EINVAL;
       }
-    struct channel_node* channel = get_channel_node(((struct fd_data*)file->private_data)->slot_dev, ioctl_param);
+      channel = get_channel_node(((struct fd_data*)file->private_data)->slot_dev, ioctl_param);
       if (channel == NULL) {
         return -ENOMEM;
       }
