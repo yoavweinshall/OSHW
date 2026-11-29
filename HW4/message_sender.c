@@ -5,30 +5,33 @@
 #include <errno.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/ioctl.h>
+#include "message_slot.h"
 
-void main(int argc, char **argv[]){
+int main(int argc, char *argv[]){
     if (argc !=5){
         errno = EINVAL;
-        perror("Usage: %s <device_path> <channel_id> <cen> <message>\n", argv[0]);
+        perror("Usage: <executable> <device_path> <channel_id> <cen> <message>\n");
         return 1;
     }
+    long channel_id;
+    long censorship_mode;
     int fd;
     char* filepath = argv[1];
-    int channel_id = atoi(argv[2]);
-    int censorship_mode = atoi(argv[3]);
+    sscanf(argv[2], "%ld", &channel_id);
+    sscanf(argv[3], "%ld", &censorship_mode);
     char* message = argv[4];
 
     if ((fd = open(filepath, O_RDWR)) < 0){
-        perror("Failed to open device file: %s\n", filepath);
+        perror("Failed to open device file");
         return 1;
     }
-
+    if (ioctl(fd, MSG_SLOT_SET_CEN, censorship_mode) < 0){
+    perror("Failed to set censorship mode via ioctl");
+    return 1;
+    }
     if (ioctl(fd, MSG_SLOT_CHANNEL, channel_id) < 0){
         perror("Failed to set channel id via ioctl");
-        return 1;
-    }
-    if (ioctl(fd, MESS_SLOT_SET_CEN, censorship_mode) < 0){
-        perror("Failed to set censorship mode via ioctl");
         return 1;
     }
    if (write(fd, message, strlen(message)) < 0){

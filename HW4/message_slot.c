@@ -19,9 +19,8 @@ MODULE_LICENSE("GPL");
 //Our custom definitions of IOCTL operations
 #include "message_slot.h"
 
+static struct slot_device* slot_devices[256] = {NULL};
 
-//Do we need to encrypt?
-static int encryption_flag = 0;
 
 struct channel_node {
   unsigned long channel_id;
@@ -32,42 +31,39 @@ struct channel_node {
 };
 
 struct slot_device {
-  unsigned int minor;
   struct channel_node* channels;
+};
+
+struct fd_data {
+  struct slot_device* slot_dev;
+  unsigned int minor;
+  int encryption_flag;
   struct channel_node* current_channel;
-  struct slot_device* next;
 };
 
 //================== DEVICE FUNCTIONS ===========================
-static int device_open( struct inode* inode,
-                        struct file*  file )
-{
-  if(!(file->private_data = kmalloc(sizeof(struct slot_device), GFP_KERNEL))) {
+static int device_open(struct inode* inode, struct file*  file) {
+  if(!(file->private_data = kmalloc(sizeof(struct fd_data), GFP_KERNEL))) {
     return -ENOMEM;
   }
-  ((struct slot_device*)file->private_data)->minor = iminor(inode);
-  ((struct slot_device*)file->private_data)->channels = NULL;
-  ((struct slot_device*)file->private_data)->next = NULL;
+  ((struct fd_data*)file->private_data)->minor = iminor(inode);
+  ((struct fd_data*)file->private_data)->current_channel = NULL;
+  ((struct fd_data*)file->private_data)->encryption_flag = FALSE;
+  if (slot_devices[iminor(inode)] == NULL) {
+    if (!(slot_devices[iminor(inode)] = kmalloc(sizeof(struct slot_device), GFP_KERNEL))) {
+      return -ENOMEM;
+    }
+    slot_devices[iminor(inode)]->channels = NULL;
+  }
+  ((struct fd_data*)file->private_data)->slot_dev = slot_devices[iminor(inode)];
+  
   printk("Invoking device_open(%p)\n", file);
   return SUCCESS;
 }
 
 //---------------------------------------------------------------
 static int device_release( struct inode* inode, struct file* file) {
-  struct slot_device* slot_device = ((struct slot_device*)file->private_data);
-  struct channel_node* current_channel = slot_device->channels;
-
-  // Free the memory allocated for each channel
-  while (current_channel != NULL) {
-    struct channel_node* next_channel = current_channel->next;
-    kfree(current_channel->message);
-    kfree(current_channel);
-    current_channel = next_channel;
-  }
-
-  // Free the memory allocated for the slot device
-  kfree(slot_device);
-
+  kfree(file->private_data);
   return SUCCESS;
 }
 
@@ -76,24 +72,29 @@ static int device_release( struct inode* inode, struct file* file) {
 // the device file attempts to read from it
 static ssize_t device_read(struct file* file, char __user* buffer, size_t length, loff_t* offset) {
   ssize_t i;
-  struct channel_node* current_channel = ((struct slot_device*)file->private_data)->current_channel;
+  struct channel_node* current_channel = ((struct fd_data*)file->private_data)->current_channel;
   // check if a channel has been selected
-  if (((struct slot_device*)file->private_data)->current_channel == NULL) {
+  if (((struct fd_data*)file->private_data)->current_channel == NULL) {
     printk("Invoking device_read(%p,%ld) - no channel selected\n", file, length);
-    errno = EINVAL;
-    return -1;
+    return -EINVAL;
+  }
+  if (buffer == NULL) {
+    printk("Invoking device_read(%p,%ld) - message too long\n", file, length);
+    return -EINVAL;
   }
   // check if the message exists in the channel
   if (current_channel->has_message == FALSE) {
     printk("Invoking device_read(%p,%ld) - no message in channel\n", file, length);
-    errno = EWOULDBLOCK;
-    return -1;
+    return -EWOULDBLOCK;
+  }
+  if (length < current_channel->message_length) {
+    printk("Invoking device_read(%p,%ld) - message too long\n", file, length);
+    return -ENOSPC;
   }
   // copy the message from kernel space to user space
   for (i = 0; i < current_channel->message_length; i++) {
-    if (put_user(encryption_flag && i % 4 == 3 ? '#' : current_channel->message[i], &buffer[i]) == -1) {
-      errno = EFAULT;
-      return -1;
+    if (put_user(current_channel->message[i], &buffer[i]) < 0) {
+      return -EFAULT;
     }
   }
   return current_channel->message_length;
@@ -104,32 +105,42 @@ static ssize_t device_read(struct file* file, char __user* buffer, size_t length
 // the device file attempts to write to it
 static ssize_t device_write(struct file* file, const char __user* buffer, size_t length, loff_t* offset) {
   ssize_t i;
-  struct channel_node* current_channel = ((struct slot_device*)file->private_data)->current_channel;
+  struct channel_node* current_channel = ((struct fd_data*)file->private_data)->current_channel;
   // check if a channel has been selected
-  if (((struct slot_device*)file->private_data)->current_channel == NULL) {
+  if (((struct fd_data*)file->private_data)->current_channel == NULL) {
     printk("Invoking device_write(%p,%ld) - no channel selected\n", file, length);
-    errno = EINVAL;
-    return -1;
+    return -EINVAL;
+  }
+  if (buffer == NULL) {
+    printk("Invoking device_write(%p,%ld) - message too long\n", file, length);
+    return -EINVAL;
   }
   // check if the message is too long or empty
-  if (length > BUF_LEN || length == 0 || buffer == NULL) {
+  if (length > BUF_LEN || length == 0) {
     printk("Invoking device_write(%p,%ld) - message too long\n", file, length);
-    errno = EMSGSIZE;
-    return -1;
+    return -EMSGSIZE;
   }
 
   printk("Invoking device_write(%p,%ld)\n", file, length);
-  if((current_channel->message == NULL) == -1) {
-    errno = ENOMEM;
-    return -1;
+  char* temp_message;
+  if (!(temp_message = kmalloc(length * sizeof(char), GFP_KERNEL))) {
+    return -ENOMEM;
   }
   // copy the message from user space to kernel space
   for (i = 0; i < length; i++) {
-    if (get_user(current_channel->message[i], (encryption_flag && (i % 4 == 3)) ? '#' : &buffer[i]) == -1) {
-      errno = EFAULT;
-      return -1;
+    if (get_user(temp_message[i], &buffer[i]) < 0) {
+      kfree(temp_message);
+      return -EFAULT;
     }
   }
+  if (((struct fd_data*)file->private_data)->encryption_flag == TRUE) {
+    // apply censorship to the message
+    for (i = 3; i < length; i+=4) {
+      temp_message[i] = '#';
+      }
+    }
+  kfree(current_channel->message);
+  current_channel->message = temp_message;
   current_channel->message_length = length;
   current_channel->has_message = TRUE;
   return length;
@@ -143,10 +154,12 @@ struct channel_node* create_channel_node(unsigned long channel_id) {
     new_node->channel_id = channel_id;
     new_node->has_message = FALSE;
     new_node->next = NULL;
+    new_node->message = NULL;
+    new_node->message_length = 0;
     return new_node;
 }
 
-struct channel_node* get_channel_node(unsigned long channel_id) {
+struct channel_node* get_channel_node(struct slot_device* slot_dev, unsigned long channel_id) {
   // get the channel node for the given channel id, creating it if it doesn't exist
   struct channel_node* current = slot_dev->channels;
   struct channel_node* new_channel;
@@ -155,13 +168,18 @@ struct channel_node* get_channel_node(unsigned long channel_id) {
       return NULL;
     }
     slot_dev->channels = current;
+    return current;
   }
 
-  while (current->next != NULL) {
+  while (TRUE) {
     if (current->channel_id == channel_id) {
       return current;
     }
+    if (current->next == NULL) {
+      break;
+    }
     current = current->next;
+
   }
   if ((new_channel = create_channel_node(channel_id)) == NULL) {
     return NULL;
@@ -176,32 +194,34 @@ static long device_ioctl(struct file* file, unsigned int ioctl_command_id, unsig
   // Switch according to the ioctl called
   switch( ioctl_command_id ) {
     // Set the message of the device driver
-    case MSG_SLOT_CHANNEL:
-    if (ioctl_param == 0) {
-      printk( "Invoking ioctl: channel id is 0\n" );
-      errno = EINVAL;
-      return -1;
-    }
-    struct channel_node* channel = get_channel_node(ioctl_param);
-      if (channel == NULL) {
-        //TODO: handle error
-        return -1;
+    case MSG_SLOT_CHANNEL: {
+      if (ioctl_param == 0) {
+        printk( "Invoking ioctl: channel id is 0\n" );
+        return -EINVAL;
       }
-      ((struct slot_device*)file->private_data)->current_channel = channel;
+    struct channel_node* channel = get_channel_node(((struct fd_data*)file->private_data)->slot_dev, ioctl_param);
+      if (channel == NULL) {
+        return -ENOMEM;
+      }
+      ((struct fd_data*)file->private_data)->current_channel = channel;
       printk( "Invoking ioctl: setting channel to %ld\n", ioctl_param );
       break;
-
+    }
     // Set the encryption flag of the device driver
-    case MSG_SLOT_SET_CEN:
+    case MSG_SLOT_SET_CEN: {
+      if (ioctl_param != TRUE && ioctl_param != FALSE) {
+        printk( "Invoking ioctl: encryption flag is not 0 or 1\n");
+        return -EINVAL;
+      }
       printk( "Invoking ioctl: setting encryption flag to %ld\n", ioctl_param);
-      encryption_flag = ioctl_param;
+      ((struct fd_data*)file->private_data)->encryption_flag = ioctl_param;
       break;
-
-    default:
+    }
+    default: {
       printk( "Invoking ioctl: unknown command "
               "(%d)\n", ioctl_command_id );
-      errno = EINVAL;
-      return -1;
+      return -EINVAL;
+    }
   }
 
   return SUCCESS;
@@ -222,8 +242,7 @@ struct file_operations Fops = {
 
 //---------------------------------------------------------------
 // Initialize the module - Register the character device
-static int __init simple_init(void)
-{
+static int __init simple_init(void) {
   int rc = -1;
 
   // Register driver capabilities. Obtain major num
@@ -231,7 +250,7 @@ static int __init simple_init(void)
 
   // Negative values signify an error
   if( rc < 0 ) {
-    printk( KERN_ALERT "%s registraion failed for  %d\n",
+    printk( KERN_ERR "%s registraion failed for  %d\n",
                        DEVICE_FILE_NAME, MAJOR_NUM );
     return rc;
   }
@@ -248,10 +267,23 @@ static int __init simple_init(void)
 }
 
 //---------------------------------------------------------------
-static void __exit simple_cleanup(void)
-{
+static void __exit simple_cleanup(void) {
   // Unregister the device
   // Should always succeed
+  int i;
+  for (i = 0; i < 256; i++) {
+    if (slot_devices[i] != NULL) {
+      struct channel_node* current_channel = slot_devices[i]->channels;
+      while (current_channel != NULL) {
+        struct channel_node* next_channel = current_channel->next;
+        kfree(current_channel->message);
+        kfree(current_channel);
+        current_channel = next_channel;
+      }
+      kfree(slot_devices[i]);
+    }
+  }
+
   unregister_chrdev(MAJOR_NUM, DEVICE_RANGE_NAME);
 }
 
