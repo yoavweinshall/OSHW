@@ -43,12 +43,18 @@ void destroyQueue(void) {
 }
 
 void enqueue(void *element) {
+    //allocate a new node for the element to be enqueued. 
+    // We don't need to lock yet since we are just allocating memory.
+    node_t *new_node = malloc(sizeof(*new_node));
+    new_node->data = element;
+    new_node->next = NULL;
 
     mtx_lock(&queue->lock);
     // critical section: check if there are any waiters waiting for an item. 
     //skip the queue and signal the waiter if there is one. 
     // Otherwise, add the new node to the end of the queue.
     if (queue->waiters_head != NULL) {
+        
         waiter_t *waiter = queue->waiters_head;
         queue->waiters_head = waiter->next;
         if (queue->waiters_head == NULL) {
@@ -57,20 +63,18 @@ void enqueue(void *element) {
         waiter->data = element;
         waiter->ready = 1;
         cnd_signal(&waiter->condition);
+        mtx_unlock(&queue->lock);
+        free(new_node);
     } else {
         // No waiters, add the new node to the end of the queue
-        node_t *new_node = malloc(sizeof(*new_node));
-        new_node->data = element;
-        new_node->next = NULL;
-
         if (queue->tail == NULL) {
             queue->head = new_node;
         } else {
             queue->tail->next = new_node;
         }
         queue->tail = new_node;
+        mtx_unlock(&queue->lock);
     }
-    mtx_unlock(&queue->lock);
 }
 
 void *dequeue(void) {
@@ -78,11 +82,12 @@ void *dequeue(void) {
     mtx_lock(&queue->lock);
     if (queue->head != NULL) {
         node_t *node = queue->head;
-        element = node->data;
         queue->head = node->next;
         if (queue->head == NULL) {
             queue->tail = NULL;
         }
+        mtx_unlock(&queue->lock);
+        element = node->data;
         free(node);
     } else {
     // queue is empty, wait for an item to be enqueued. 
@@ -98,10 +103,10 @@ void *dequeue(void) {
         cnd_wait(&waiter.condition, &queue->lock);
     }
     element = waiter.data;
+    mtx_unlock(&queue->lock);
     cnd_destroy(&waiter.condition);
     }
     ++queue->visited_count;
-    mtx_unlock(&queue->lock);
 
     return element;
 }
